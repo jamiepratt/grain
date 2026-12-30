@@ -99,6 +99,52 @@ return `{:datastar/status 404 :datastar/hiccup [:main#app "Order not found"]}`.
 An empty successful result defaults to 200. Use an integer from 200 through
 599 for an explicit status. Responses with status 204, 205 or 304 have no body.
 
+To redirect an initial HTML page response, return `:datastar/redirect` on an
+authorized, non-anomaly query result — either a non-blank location string
+(defaults to HTTP `303`) or a map `{:location "/..." :status 301}` with a
+status in `#{301 302 303 307 308}` (defaults to `303`). Redirects skip
+`:page-meta`, emit no HTML body, and are ignored on live SSE streams.
+
+To set or override HTTP response headers on an authorized, non-anomaly HTML
+result (including bodyless statuses and redirects), return `:datastar/headers`
+as a map of non-blank string names to string or sequence-of-string values.
+Headers merge case-insensitively over defaults (`"Content-Type"` and
+`"Cache-Control" "no-store"`), while `:datastar/redirect`'s `"Location"` always
+wins over any `"Location"` in `:datastar/headers`. Anomalies and unauthorized
+reads ignore `:datastar/redirect` and `:datastar/headers`. Invalid redirect or
+header values (such as CR/LF characters or disallowed status codes) fail as
+render errors, logging `::initial-page-render-error` and returning a generic
+`500`.
+
+### Non-streaming HTML pages
+
+Set `:datastar/stream? false` on a query (or in `ds/routes` `overrides`) to
+serve an HTML page without live SSE routes. This requires
+`:datastar/initial-render :html` and validates that `:datastar/stream?` is a
+boolean.
+
+```clojure
+(defquery :docs guide-page
+  {:authorized?      (constantly true)
+   :datastar/path    "/docs/:slug"
+   :datastar/stream? false}
+  [context]
+  {:datastar/hiccup  [:article (load-guide (get-in context [:query :slug]))]
+   :datastar/headers {"cache-control" "public, max-age=300"}})
+```
+
+A non-streaming query generates only the GET page route (omitting GET and POST
+`/__stream`), omits `data-init`, `dsNonce`, and the fallback empty `#app` div,
+and is rejected by `ds/stream-path` and `ui/refresh` at authoring time (while
+`ds/page-path` and `ui/href` remain valid). When no `:datastar/auth-redirect`
+is configured, an unauthorized GET returns HTTP `403` with no query content or
+`:page-meta` (streaming pages retain their `200` empty-shell behavior).
+
+By default, non-streaming pages keep the Datastar `<script>` tag and
+`data-signals` (`__grainAction`) so `ui/dispatch` and client-side signals still
+work. Pass explicit `:datastar-url nil` in `:datastar/shim-opts` to omit the
+`<script>` tag (and omit `data-signals` as well when streaming is disabled).
+
 A query fault or a thrown document render returns 500 with a generic message.
 The application's μ/log publisher receives one diagnostic when a handler
 returns nil or a handler or renderer throws.
@@ -127,8 +173,9 @@ without claims or `:unauthorized` with claims. Queries whose predicate accepts
 For an additional prerequisite, set
 `:datastar/gate {:check shift-ready? :redirect "/shift-start"}`. The check
 receives the system context merged with `:grain/additional-context` and the
-request’s `:query-params`. On failure, `:redirect` may be a path or a function
-of that context. Its fallback is the auth redirect’s `:unauthorized` path.
+request’s `:query-params` and `:path-params`. On failure, `:redirect` may be a
+path or a function of that context. Its fallback is the auth redirect’s
+`:unauthorized` path.
 
 Generated routes parse signals first, then apply the auth redirect, gate,
 per-query interceptors and finally the page or stream handler.
@@ -284,6 +331,7 @@ more keep-alive traffic. Set it globally in route defaults or on an individual q
 | Key | Description | Default |
 | --- | --- | --- |
 | `:datastar/path` | Route path, supports Pedestal path params (e.g. `/events/:event-id`) | — |
+| `:datastar/stream?` | Boolean toggle for SSE `/__stream` routes; set `false` (with `:datastar/initial-render :html`) for non-streaming HTML pages | `true` |
 | `:datastar/action-path` | Shared command action endpoint emitted into a Datastar page | `/actions` |
 | `:datastar/title` | HTML `<title>` in the shim page | `"Grain App"` |
 | `:datastar/fps` | Polling rate (ignored in event-driven mode; `0` means one-shot) | `0` |

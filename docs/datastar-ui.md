@@ -97,7 +97,9 @@ suffix value, as in `{:debounce "250ms"}`. False and nil omit the modifier.
 | `(ui/href :customers/profile {:path-params {:id id} :query-params {:tab "history"}})` | Link to the query’s page. Match parameter names to the registered route template. |
 
 Use registered keywords for route targets. Both query helpers require
-`:datastar/path`. `refresh` takes an optional third map with `:method`,
+`:datastar/path`. `refresh` rejects queries registered with
+`:datastar/stream? false` (since they expose no `/__stream` route), while
+`href` remains valid. `refresh` takes an optional third map with `:method`,
 `:path-params`, `:query-params` or `:include-nonce? false`.
 `dispatch` accepts a `:post` override for the reserved action signal.
 

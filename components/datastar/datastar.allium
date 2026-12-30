@@ -62,6 +62,9 @@ external entity Query {
     event_type_filters: List<EventTypeFilter>
     -- Whether this query is exposed as a live page (the app gave it a path).
     has_page: Boolean
+    -- Whether an exposed page opens a live stream (defaults to true; opting
+    -- out requires config.initial_render = html).
+    streams_enabled: Boolean
 }
 
 -- One observation of a domain event from the event feed. Direct publication
@@ -375,6 +378,7 @@ rule QueryExposed {
 -- so later events re-render it.
 rule ViewOpens {
     when: BrowserOpensView(principal, query, nonce)
+    requires: query.streams_enabled
 
     -- event_driven needs BOTH a declared event dependency AND a live event feed:
     -- a query that declares triggering types but reaches a runtime with no feed
@@ -609,6 +613,34 @@ surface LiveViewBoundary {
         -- meanings (400, 403, 409). Statuses that forbid a body send no document.
         -- The status of a document is settled before its live stream opens.
 
+    @guarantee PageRedirects
+        -- An authorized, non-anomaly html result may redirect the initial page
+        -- response to a non-blank location without CR/LF characters, using an
+        -- allowed 3xx redirect status (301, 302, 303, 307 or 308; defaulting to
+        -- 303). Redirects skip page metadata and send no HTML body. An invalid
+        -- redirect declaration fails as a render error (logged once, generic 500).
+        -- Live streams ignore redirect results.
+
+    @guarantee PageResponseHeaders
+        -- An authorized, non-anomaly html result may supply custom HTTP response
+        -- headers (non-blank string names to string or sequence-of-string values,
+        -- with no CR/LF characters) on document, bodyless, and redirect responses.
+        -- Custom headers merge case-insensitively over defaults while preserving
+        -- caller key casing, except that a redirect's Location always takes
+        -- precedence. Invalid headers fail as a render error (logged once,
+        -- generic 500). Anomalies and unauthorized reads ignore custom headers.
+
+    @guarantee NonStreamingPages
+        -- A routed page may explicitly opt out of live streaming (requiring a
+        -- boolean flag and config.initial_render = html; rejected at route build
+        -- otherwise). A non-streaming page exposes only its page entry point,
+        -- omits stream initialization, per-load nonce and empty fallback target,
+        -- and retains client scripts and action signals unless client scripts are
+        -- explicitly omitted (in which case action signals are omitted too).
+        -- Without a configured auth redirect, an unauthorized request to a
+        -- non-streaming page returns HTTP 403 with no query content or page
+        -- metadata; streaming pages retain their existing empty-shell behavior.
+
     @guarantee RenderFailureDiagnostic
         -- A thrown page or stream render emits one diagnostic through the app's
         -- existing structured logging pipeline with the query and original exception.
@@ -692,7 +724,10 @@ surface CheckedUiAuthoring {
         -- keys present, no unknown keys); a refresh and a page link resolve
         -- their target through the query registry. A literal route string or an
         -- unregistered target is rejected at authoring time, so UI code cannot
-        -- drift from the commands and queries that actually exist.
+        -- drift from the commands and queries that actually exist. A refresh
+        -- (and stream path lookup) also rejects a query registered as
+        -- non-streaming, since no stream route exists for it; page links to that
+        -- query remain valid.
 
     @guarantee RemovedIndexedRowsStayRemoved
         -- A value binding into a nested collection may outlive its parent row

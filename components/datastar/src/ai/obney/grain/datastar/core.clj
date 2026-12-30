@@ -240,13 +240,21 @@
 (defn stream-path
   "Resolves a query keyword to its generated Datastar stream path.
 
+   Throws when the query is not registered, has no `:datastar/path`, or sets
+   `:datastar/stream? false`.
+
    `params` may include `:path-params` and `:query-params`."
   ([query-name query-registry]
    (stream-path query-name {} query-registry))
   ([query-name params query-registry]
    (let [page (page-path query-name (select-keys params [:path-params]) query-registry)
-         stream (if (= page "/") "/__stream" (str page "/__stream"))]
-     (append-query-params stream (:query-params params)))))
+         entry (get query-registry query-name)]
+     (when (false? (:datastar/stream? entry))
+       (throw (ex-info "Datastar query has :datastar/stream? false and does not expose a stream route"
+                       {:query query-name
+                        :entry entry})))
+     (let [stream (if (= page "/") "/__stream" (str page "/__stream"))]
+       (append-query-params stream (:query-params params))))))
 
 ;; ---------------------- ;;
 ;; SSE Event Formatters   ;;
@@ -891,103 +899,207 @@
         query-context (view-query-context context (:grain/additional-context pedestal-context) raw-query)]
     (read-view query-context (query-entry query-context))))
 
-(defn- page-status [result]
-  (if (anomaly? result)
+(def ^:private allowed-redirect-statuses
+  #{301 302 303 307 308})
+
+(defn- header-safe-string? [s]
+  (and (string? s) (not (re-find #"[\r\n]" s))))
+
+(defn- validate-redirect! [redirect]
+  (let [{:keys [location status]}
+        (cond
+          (string? redirect)
+          {:location redirect :status 303}
+
+          (map? redirect)
+          (do
+            (when-let [extra (seq (remove #{:location :status} (keys redirect)))]
+              (throw (ex-info "Unexpected keys in :datastar/redirect map"
+                              {:unexpected-keys (vec extra)})))
+            {:location (:location redirect)
+             :status (if (contains? redirect :status) (:status redirect) 303)})
+
+          :else
+          (throw (ex-info "Expected a non-blank string or map for :datastar/redirect" {})))]
+    (when-not (and (header-safe-string? location) (not (string/blank? location)))
+      (throw (ex-info "Expected a non-blank, CR/LF-free string :location for :datastar/redirect" {})))
+    (when-not (contains? allowed-redirect-statuses status)
+      (throw (ex-info "Expected :datastar/redirect :status to be one of 301, 302, 303, 307, 308"
+                      {:status status})))
+    {:location location :status status}))
+
+(defn- validate-headers! [headers]
+  (when-not (map? headers)
+    (throw (ex-info "Expected a map for :datastar/headers" {})))
+  (reduce-kv
+   (fn [acc k v]
+     (when-not (and (header-safe-string? k) (not (string/blank? k)))
+       (throw (ex-info "Expected non-blank, CR/LF-free string header names in :datastar/headers" {})))
+     (let [validated-v
+           (cond
+             (header-safe-string? v) v
+             (sequential? v)
+             (mapv (fn [item]
+                     (when-not (header-safe-string? item)
+                       (throw (ex-info "Expected CR/LF-free string header values in :datastar/headers" {})))
+                     item)
+                   v)
+             :else
+             (throw (ex-info "Expected string or sequence of strings for header values in :datastar/headers" {})))]
+       (assoc acc k validated-v)))
+   {}
+   headers))
+
+(defn- merge-headers-ci
+  "Merges HTTP header maps case-insensitively. Later maps replace earlier
+   entries with the same lower-cased name while preserving the later key's
+   casing (except \"content-type\", which is canonicalized to \"Content-Type\"
+   because Pedestal's servlet-interceptor looks up that exact key and otherwise
+   injects \"text/plain\")."
+  [& header-maps]
+  (reduce
+   (fn [acc m]
+     (reduce-kv
+      (fn [headers k v]
+        (let [lk (string/lower-case k)
+              canonical-k (if (= "content-type" lk) "Content-Type" k)
+              without-existing (reduce-kv (fn [h ek ev]
+                                            (if (= lk (string/lower-case ek))
+                                              h
+                                              (assoc h ek ev)))
+                                          {}
+                                          headers)]
+          (assoc without-existing canonical-k v)))
+      acc
+      m))
+   {}
+   header-maps))
+
+(defn- page-status [result stream?]
+  (cond
+    (= ::unauthorized result) (if stream? 200 403)
+    (anomaly? result)
     (case (::anom/category result)
       ::anom/not-found 404
       ::anom/incorrect 400
       ::anom/forbidden 403
       ::anom/conflict 409
       500)
+    :else
     (let [status (:datastar/status result 200)]
       (when-not (and (integer? status) (<= 200 status 599))
         (throw (ex-info "Expected an integer :datastar/status between 200 and 599" {})))
       status)))
 
 (defn- shim-page-enter
-  [opts context result status]
-  (let [{:keys [title stream-path body head datastar-url html-attrs stream-method action-path]
-         :or {title "Grain App"
-              datastar-url default-datastar-url
-              stream-method "get"
-              action-path default-action-path}} opts
-        query-string (get-in context [:request :query-string])
-        ;; Resolve path params (e.g. :event-id → actual UUID) in the stream URL
-        path-params (get-in context [:request :path-params])
-        resolved-stream-path (if (and stream-path (seq path-params))
-                               (reduce-kv (fn [p k v]
-                                            (string/replace p (str ":" (name k)) (str v)))
-                                          stream-path path-params)
-                               stream-path)
-        ;; Generate a unique nonce per page load so each tab/navigation gets its own SSE.
-        ;; Emitted as a signal so Datastar includes it in every request automatically.
-        ;; Also appended to the stream URL as a query param for the initial connection.
-        nonce (str (random-uuid))
-        effective-stream-path (when resolved-stream-path
-                                (let [base (if (and query-string (seq query-string))
-                                             (str resolved-stream-path "?" query-string)
-                                             resolved-stream-path)
-                                      separator (if (string/includes? base "?") "&" "?")]
-                                  ;; __grainConnect marks THIS as the persistent stream's
-                                  ;; (re)connect. It is a bare URL param, never a Datastar
-                                  ;; signal, so it is replayed verbatim on every SSE
-                                  ;; auto-reconnect (the same replay that carries dsNonce)
-                                  ;; but is absent from signal-update refreshes. The stream
-                                  ;; handler treats a marked request as a rebind, not a reuse.
-                                  (str base separator
-                                       ds-nonce-param "=" nonce
-                                       "&" grain-connect-param "=1")))
-        reserved-signals (cond-> {"__grainAction" action-path}
-                           effective-stream-path (assoc ds-nonce-param nonce))
-        failed? (anomaly? result)
-        metadata (when (and (:page-meta opts) (not failed?) (not= ::unauthorized result))
-                   ((:page-meta opts) {:request (:request context) :result result}))
-        initial-view (cond
-                       failed? (case status
-                                 404 [:div#app "Page not found"]
-                                 500 [:div#app "Unable to render page"]
-                                 nil)
-                       (:datastar/hiccup result) (h/raw (render-html (:datastar/hiccup result))))
-        page-html (str "<!DOCTYPE html>"
-                       (h/html
-                         [:html (or html-attrs {})
-                          [:head
-                           [:meta {:charset "UTF-8"}]
-                           [:meta {:name "viewport" :content "width=device-width, initial-scale=1.0"}]
-                           [:title (or (:title metadata) title)]
-                           [:script {:type "module" :src datastar-url}]
-                           (when head (if (fn? head) (head) head))
-                           (:head metadata)]
+  ([opts context result status]
+   (shim-page-enter opts context result status nil))
+  ([opts context result status custom-headers]
+   (let [{:keys [title stream-path body head html-attrs stream-method action-path]
+          :or {title "Grain App"
+               stream-method "get"
+               action-path default-action-path}} opts
+         datastar-url (if (contains? opts :datastar-url)
+                        (:datastar-url opts)
+                        default-datastar-url)
+         query-string (get-in context [:request :query-string])
+         ;; Resolve path params (e.g. :event-id → actual UUID) in the stream URL
+         path-params (get-in context [:request :path-params])
+         resolved-stream-path (if (and stream-path (seq path-params))
+                                (reduce-kv (fn [p k v]
+                                             (string/replace p (str ":" (name k)) (str v)))
+                                           stream-path path-params)
+                                stream-path)
+         ;; Generate a unique nonce per page load so each tab/navigation gets its own SSE.
+         ;; Emitted as a signal so Datastar includes it in every request automatically.
+         ;; Also appended to the stream URL as a query param for the initial connection.
+         nonce (str (random-uuid))
+         effective-stream-path (when resolved-stream-path
+                                 (let [base (if (and query-string (seq query-string))
+                                              (str resolved-stream-path "?" query-string)
+                                              resolved-stream-path)
+                                       separator (if (string/includes? base "?") "&" "?")]
+                                   ;; __grainConnect marks THIS as the persistent stream's
+                                   ;; (re)connect. It is a bare URL param, never a Datastar
+                                   ;; signal, so it is replayed verbatim on every SSE
+                                   ;; auto-reconnect (the same replay that carries dsNonce)
+                                   ;; but is absent from signal-update refreshes. The stream
+                                   ;; handler treats a marked request as a rebind, not a reuse.
+                                   (str base separator
+                                        ds-nonce-param "=" nonce
+                                        "&" grain-connect-param "=1")))
+         reserved-signals (cond-> {}
+                            (or effective-stream-path datastar-url)
+                            (assoc "__grainAction" action-path)
+                            effective-stream-path
+                            (assoc ds-nonce-param nonce))
+         failed? (anomaly? result)
+         metadata (when (and (:page-meta opts) (not failed?) (not= ::unauthorized result))
+                    ((:page-meta opts) {:request (:request context) :result result}))
+         initial-view (cond
+                        failed? (case status
+                                  404 [:div#app "Page not found"]
+                                  500 [:div#app "Unable to render page"]
+                                  nil)
+                        (:datastar/hiccup result) (h/raw (render-html (:datastar/hiccup result))))
+         page-html (str "<!DOCTYPE html>"
+                        (h/html
+                          [:html (or html-attrs {})
+                           [:head
+                            [:meta {:charset "UTF-8"}]
+                            [:meta {:name "viewport" :content "width=device-width, initial-scale=1.0"}]
+                            [:title (or (:title metadata) title)]
+                            (when datastar-url
+                              [:script {:type "module" :src datastar-url}])
+                            (when head (if (fn? head) (head) head))
+                            (:head metadata)]
                            [:body (cond-> {}
-                                  effective-stream-path
-                                  (assoc :data-init (str "@" stream-method "('" effective-stream-path "')"))
-                                  ;; Reserved signals for checked UI route refs.
-                                  (seq reserved-signals)
-                                  (assoc :data-signals (json/write-str reserved-signals)))
+                                    effective-stream-path
+                                    (assoc :data-init (str "@" stream-method "('" effective-stream-path "')"))
+                                    ;; Reserved signals for checked UI route refs.
+                                    (seq reserved-signals)
+                                    (assoc :data-signals (json/write-str reserved-signals)))
+                            (when body body)
+                            (or initial-view (when effective-stream-path [:div {:id "app"}]))]]))]
+     (assoc context :response
+            {:status status
+             :headers (merge-headers-ci {"Content-Type" "text/html; charset=UTF-8"
+                                         "Cache-Control" "no-store"}
+                                        custom-headers)
+             :body page-html}))))
 
-
-                           (when body body)
-                           (or initial-view (when effective-stream-path [:div {:id "app"}]))]]))]
-    (assoc context :response
-           {:status status
-            :headers {"Content-Type" "text/html; charset=UTF-8"
-                      "Cache-Control" "no-store"}
-            :body page-html})))
-
-(defn- page-interceptor [opts query-name initial-read]
-  {:name ::shim-page
-   :enter (fn [ctx]
-            (try
-              (let [result (when initial-read (initial-read ctx))
-                    status (page-status result)]
-                (if (#{204 205 304} status)
-                  (assoc ctx :response {:status status :headers {"Cache-Control" "no-store"}})
-                  (shim-page-enter opts ctx result status)))
-              (catch Exception e
-                (u/log ::initial-page-render-error :query-name query-name :error e)
-                ;; A failing title, head or body must not run again in the fallback.
-                (shim-page-enter (dissoc opts :page-meta :head :body :title :html-attrs)
-                                 ctx {::anom/category ::anom/fault} 500))))})
+(defn- page-interceptor
+  ([opts query-name initial-read]
+   (page-interceptor opts query-name initial-read (boolean (:stream-path opts))))
+  ([opts query-name initial-read stream?]
+   {:name ::shim-page
+    :enter (fn [ctx]
+             (try
+               (let [result (when initial-read (initial-read ctx))
+                     authorized-result? (and (map? result) (not (anomaly? result)))]
+                 (if (and authorized-result? (contains? result :datastar/redirect))
+                   (let [{:keys [location status]} (validate-redirect! (:datastar/redirect result))
+                         custom-headers (when (contains? result :datastar/headers)
+                                          (validate-headers! (:datastar/headers result)))
+                         headers (merge-headers-ci {"Cache-Control" "no-store"}
+                                                   custom-headers
+                                                   {"Location" location})]
+                     (assoc ctx :response {:status status :headers headers}))
+                   (let [status (page-status result stream?)
+                         custom-headers (when (and authorized-result?
+                                                   (contains? result :datastar/headers))
+                                          (validate-headers! (:datastar/headers result)))]
+                     (if (#{204 205 304} status)
+                       (assoc ctx :response
+                              {:status status
+                               :headers (merge-headers-ci {"Cache-Control" "no-store"}
+                                                          custom-headers)})
+                       (shim-page-enter opts ctx result status custom-headers)))))
+               (catch Exception e
+                 (u/log ::initial-page-render-error :query-name query-name :error e)
+                 ;; A failing title, head or body must not run again in the fallback.
+                 (shim-page-enter (dissoc opts :page-meta :head :body :title :html-attrs)
+                                  ctx {::anom/category ::anom/fault} 500))))}))
 
 (defn shim-page
   "Interceptor factory. HTML shell with Datastar JS.
@@ -1097,23 +1209,24 @@
 
 (defn gate-interceptor
   "Interceptor factory. Calls check-fn with the grain context merged with
-   per-request auth claims and the request query-params. Redirects with 302 on
-   falsy result.
+   per-request auth claims, query-params, and path-params. Redirects with 302
+   on falsy result.
 
    context  — grain system context (event store, cache, etc.)
    gate-opts:
      :check    — (fn [gate-ctx] boolean), receives grain context + auth claims +
-                 request params under :query-params
+                 request params under :query-params and :path-params
      :redirect — redirect target on failure. Either a path string, or a fn
                  (fn [gate-ctx] path) that computes the path per-request (e.g. to
-                 carry a ?id= from the request)."
+                 carry a ?id= or :id from the request)."
   [context {:keys [check redirect]}]
   {:name ::gate
    :enter
    (fn [ctx]
      (let [additional (get ctx :grain/additional-context)
            gate-ctx (assoc (merge context additional)
-                           :query-params (get-in ctx [:request :query-params]))
+                           :query-params (get-in ctx [:request :query-params])
+                           :path-params (get-in ctx [:request :path-params]))
            result (check gate-ctx)]
        (if result
          ctx
@@ -1134,12 +1247,24 @@
            (str (namespace query-name) "-" (name query-name))))
 
 (defn- query->route-pair
-  "Given a query-name and its registry entry, returns [shim-route stream-route].
+  "Given a query-name and its registry entry, returns route vectors for the query
+   ([page stream-get stream-post], or [page] when :datastar/stream? is false).
    Returns nil if the entry has no :datastar/path.
    defaults is an optional map with :datastar/shim-opts and :datastar/auth-redirect."
   [context query-name entry defaults]
   (when-let [path (:datastar/path entry)]
-    (let [stream-path (if (= path "/") "/__stream" (str path "/__stream"))
+    (let [initial-render (:datastar/initial-render defaults :shell)
+          _ (when (and (contains? entry :datastar/stream?)
+                       (not (boolean? (:datastar/stream? entry))))
+              (throw (ex-info "Expected a boolean for :datastar/stream?"
+                              {:query query-name
+                               :datastar/stream? (:datastar/stream? entry)})))
+          stream? (:datastar/stream? entry true)
+          _ (when (and (false? stream?) (not= :html initial-render))
+              (throw (ex-info ":datastar/stream? false requires :datastar/initial-render :html"
+                              {:query query-name
+                               :datastar/initial-render initial-render})))
+          stream-path (when stream? (if (= path "/") "/__stream" (str path "/__stream")))
           title (or (:datastar/title entry) "Grain App")
           fps (:datastar/fps entry 0)
           explicit-interceptors (or (:datastar/interceptors entry) [])
@@ -1162,50 +1287,54 @@
                          auth-interceptor (conj auth-interceptor)
                          gate-int (conj gate-int)
                          true (into explicit-interceptors))
-          shim-opts (merge {:title title
-                            :stream-path stream-path
-                            :action-path (or (:datastar/action-path entry)
-                                             (:datastar/action-path defaults)
-                                             default-action-path)}
-                           (:datastar/shim-opts defaults)
-                           (:datastar/shim-opts entry))
+          shim-opts (cond-> (merge {:title title
+                                    :stream-path stream-path
+                                    :action-path (or (:datastar/action-path entry)
+                                                     (:datastar/action-path defaults)
+                                                     default-action-path)}
+                                   (:datastar/shim-opts defaults)
+                                   (:datastar/shim-opts entry))
+                      (not stream?) (assoc :stream-path nil))
           page (page-interceptor shim-opts query-name
-                                 (when (= :html (:datastar/initial-render defaults))
-                                   #(initial-page-result context query-name %)))
+                                 (when (= :html initial-render)
+                                   #(initial-page-result context query-name %))
+                                 stream?)
           route-base (query-name->route-name query-name)
-          read-models (:grain/read-models entry)
-          event-types (when (seq read-models) (resolve-events read-models))
-          debounce-ms (:datastar/debounce-ms entry 50)
-          event-tags (:datastar/event-tags entry)
-          ;; Per-query :datastar/heartbeat-delay wins; else a global default from
-          ;; the defaults map; else nil, leaving stream-view's own default (10s).
-          ;; Only assoc'd when set so the absent case falls through to that
-          ;; default rather than passing nil to sse/start-stream.
-          heartbeat-delay (or (:datastar/heartbeat-delay entry)
-                              (:datastar/heartbeat-delay defaults))
-          stream-opts (cond-> {:fps fps}
-                        (seq event-types) (assoc :event-types event-types
-                                                 :debounce-ms debounce-ms)
-                        (some? event-tags) (assoc :event-tags event-tags)
-                        (contains? entry :datastar/event-type-filters)
-                        (assoc :event-type-filters (:datastar/event-type-filters entry))
-                        (some? (:datastar/exclude-events entry))
-                        (assoc :exclude-events (:datastar/exclude-events entry))
-                        heartbeat-delay (assoc :heartbeat-delay heartbeat-delay))]
-      (let [with-signals (fn [extra]
-                          (into [parse-datastar-signals] (concat interceptors extra)))]
-        [;; Shim page route (GET)
-         [path :get (with-signals [page])
-          :route-name (keyword (namespace route-base)
-                               (str (name route-base) "-page"))]
-         ;; Stream route (GET — initial page load via @get)
-         [stream-path :get (with-signals [(stream-view context query-name stream-opts)])
-          :route-name (keyword (namespace route-base)
-                               (str (name route-base) "-stream"))]
-         ;; Stream route (POST — @post sends signals in body)
-         [stream-path :post (with-signals [(stream-view context query-name stream-opts)])
-          :route-name (keyword (namespace route-base)
-                               (str (name route-base) "-stream-post"))]]))))
+          with-signals (fn [extra]
+                         (into [parse-datastar-signals] (concat interceptors extra)))
+          page-route [path :get (with-signals [page])
+                      :route-name (keyword (namespace route-base)
+                                           (str (name route-base) "-page"))]]
+      (if-not stream?
+        [page-route]
+        (let [read-models (:grain/read-models entry)
+              event-types (when (seq read-models) (resolve-events read-models))
+              debounce-ms (:datastar/debounce-ms entry 50)
+              event-tags (:datastar/event-tags entry)
+              ;; Per-query :datastar/heartbeat-delay wins; else a global default from
+              ;; the defaults map; else nil, leaving stream-view's own default (10s).
+              ;; Only assoc'd when set so the absent case falls through to that
+              ;; default rather than passing nil to sse/start-stream.
+              heartbeat-delay (or (:datastar/heartbeat-delay entry)
+                                  (:datastar/heartbeat-delay defaults))
+              stream-opts (cond-> {:fps fps}
+                            (seq event-types) (assoc :event-types event-types
+                                                     :debounce-ms debounce-ms)
+                            (some? event-tags) (assoc :event-tags event-tags)
+                            (contains? entry :datastar/event-type-filters)
+                            (assoc :event-type-filters (:datastar/event-type-filters entry))
+                            (some? (:datastar/exclude-events entry))
+                            (assoc :exclude-events (:datastar/exclude-events entry))
+                            heartbeat-delay (assoc :heartbeat-delay heartbeat-delay))]
+          [page-route
+           ;; Stream route (GET — initial page load via @get)
+           [stream-path :get (with-signals [(stream-view context query-name stream-opts)])
+            :route-name (keyword (namespace route-base)
+                                 (str (name route-base) "-stream"))]
+           ;; Stream route (POST — @post sends signals in body)
+           [stream-path :post (with-signals [(stream-view context query-name stream-opts)])
+            :route-name (keyword (namespace route-base)
+                                 (str (name route-base) "-stream-post"))]])))))
 
 (defn routes
   "Scans the query registry for entries with :datastar/path and generates

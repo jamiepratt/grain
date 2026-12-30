@@ -55,7 +55,11 @@
                         [:label :string]]
    :test/no-signals [:map]
    :test/signals-emitting-page [:map]
-   :test/signals-ignored-page [:map]})
+   :test/signals-ignored-page [:map]
+   :test/redirect-and-headers-page [:map [:mode :string]]
+   :test/static-html-page [:map [:slug :string]]
+   :test/static-no-script-page [:map]
+   :test/gated-item-page [:map [:item-id :string]]})
 
 ;; -------------------- ;;
 ;; Test Query/Command   ;;
@@ -656,6 +660,35 @@
           result ((:enter interceptor) {:request {:query-params {}}
                                         :grain/additional-context {}})]
       (is (= "/blocked" (get-in result [:response :headers "Location"]))))))
+
+(deftest gate-interceptor-sees-path-params-test
+  (testing ":check and dynamic :redirect both receive :path-params alongside :query-params"
+    (let [seen (atom nil)
+          interceptor (ds/gate-interceptor
+                       {:system-flag true}
+                       {:check (fn [gate-ctx]
+                                 (reset! seen gate-ctx)
+                                 (= "allowed" (get-in gate-ctx [:path-params :item-id])))
+                        :redirect (fn [gate-ctx]
+                                    (str "/denied/"
+                                         (get-in gate-ctx [:path-params :item-id])
+                                         "?from="
+                                         (get-in gate-ctx [:query-params :from])))})
+          pass-ctx {:request {:path-params {:item-id "allowed"}
+                              :query-params {:from "list"}}
+                    :grain/additional-context {:auth-claims {:user-id (random-uuid)}}}
+          fail-ctx {:request {:path-params {:item-id "secret-9"}
+                              :query-params {:from "detail"}}
+                    :grain/additional-context {:auth-claims {:user-id (random-uuid)}}}
+          pass-result ((:enter interceptor) pass-ctx)
+          fail-result ((:enter interceptor) fail-ctx)]
+      (is (nil? (:response pass-result)))
+      (is (= 302 (get-in fail-result [:response :status])))
+      (is (= "/denied/secret-9?from=detail"
+             (get-in fail-result [:response :headers "Location"])))
+      (is (= {:item-id "secret-9"} (:path-params @seen)))
+      (is (= {:from "detail"} (:query-params @seen)))
+      (is (true? (:system-flag @seen))))))
 
 ;; =========================== ;;
 ;; poll-and-render Tests        ;;
@@ -3908,3 +3941,451 @@
          (enter! {:event-pubsub ::ps} (assoc opts :event-types #{}))
          (enter! {} opts)))
     (is (= [[#{:save :rename} false true] [:fallback 100] [:fallback 100]] @started))))
+
+;; ========================================================== ;;
+;; Redirects, Custom Headers, Non-Streaming HTML & Gate Tests ;;
+;; ========================================================== ;;
+
+(deftest shim-page-datastar-url-nil-test
+  (testing "direct shim-page with :datastar-url nil and no stream-path omits script and data-signals"
+    (let [interceptor (ds/shim-page {:title "Static Direct" :datastar-url nil})
+          result ((:enter interceptor) {})
+          body (get-in result [:response :body])]
+      (is (= 200 (get-in result [:response :status])))
+      (is (not (str/includes? body "<script")))
+      (is (not (str/includes? body "data-signals")))
+      (is (not (str/includes? body "__grainAction")))
+      (is (not (str/includes? body "data-init")))))
+
+  (testing "direct shim-page with :datastar-url nil and stream-path omits script but keeps data-init and data-signals"
+    (let [interceptor (ds/shim-page {:title "Self-Hosted JS"
+                                     :stream-path "/live/__stream"
+                                     :datastar-url nil})
+          result ((:enter interceptor) {})
+          body (get-in result [:response :body])]
+      (is (= 200 (get-in result [:response :status])))
+      (is (not (str/includes? body "<script")))
+      (is (str/includes? body "data-init"))
+      (is (str/includes? body "data-signals"))
+      (is (str/includes? body "__grainAction"))
+      (is (str/includes? body "dsNonce")))))
+
+(deftest non-streaming-routes-and-validation-test
+  (let [base-entry {:authorized? (constantly true)
+                    :datastar/path "/static/:slug"
+                    :handler-fn (fn [_] {:datastar/hiccup [:main "Static"]})}
+        routes-for (fn [entry overrides defaults]
+                     (ds/routes {:query-registry {:test/static-html-page entry}}
+                                overrides defaults))]
+    (testing ":datastar/stream? false in :html mode generates only the GET page route"
+      (let [rs (routes-for (assoc base-entry :datastar/stream? false)
+                           {} {:datastar/initial-render :html})]
+        (is (= 1 (count rs)))
+        (is (= [["/static/:slug" :get]]
+               (mapv (juxt first second) rs)))))
+
+    (testing ":datastar/stream? defaults to true even when :fps 0 and no :grain/read-models"
+      (let [rs (routes-for (assoc base-entry :datastar/fps 0)
+                           {} {:datastar/initial-render :html})]
+        (is (= 3 (count rs)))))
+
+    (testing ":datastar/stream? false is allowed alongside :grain/read-models (e.g. via overrides)"
+      (let [entry (assoc base-entry :grain/read-models {:test/event-counters-rm 1})
+            rs (routes-for entry
+                           {:test/static-html-page {:datastar/stream? false}}
+                           {:datastar/initial-render :html})]
+        (is (= 1 (count rs)))
+        (is (= [["/static/:slug" :get]]
+               (mapv (juxt first second) rs)))))
+
+    (testing "override can re-enable streaming on a non-streaming query"
+      (let [rs (routes-for (assoc base-entry :datastar/stream? false)
+                           {:test/static-html-page {:datastar/stream? true}}
+                           {:datastar/initial-render :shell})]
+        (is (= 3 (count rs)))))
+
+    (testing "non-boolean :datastar/stream? throws ex-info"
+      (doseq [bad [nil "false" :no 0]]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #":datastar/stream\?"
+                              (routes-for (assoc base-entry :datastar/stream? bad)
+                                          {} {:datastar/initial-render :html}))
+            (str "bad value: " (pr-str bad)))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #":datastar/stream\?"
+                              (routes-for base-entry
+                                          {:test/static-html-page {:datastar/stream? bad}}
+                                          {:datastar/initial-render :html}))
+            (str "bad override: " (pr-str bad)))))
+
+    (testing ":datastar/stream? false requires :datastar/initial-render :html"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #":datastar/initial-render"
+                            (routes-for (assoc base-entry :datastar/stream? false) {} {})))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #":datastar/initial-render"
+                            (routes-for (assoc base-entry :datastar/stream? false)
+                                        {} {:datastar/initial-render :shell}))))))
+
+(deftest stream-path-rejects-non-streaming-query-test
+  (let [registry {:test/static-html-page {:datastar/path "/static/:slug"
+                                          :datastar/stream? false}
+                  :test/live-page {:datastar/path "/live/:slug"}}]
+    (is (= "/static/hello"
+           (ds/page-path :test/static-html-page {:path-params {:slug "hello"}} registry)))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #":datastar/stream\?"
+                          (ds/stream-path :test/static-html-page {:path-params {:slug "hello"}} registry)))
+    (is (= "/live/hello/__stream"
+           (ds/stream-path :test/live-page {:path-params {:slug "hello"}} registry)))))
+
+(deftest poll-and-render-ignores-redirect-and-headers-test
+  (testing "redirect-only result produces no SSE patch"
+    (let [context {:query-registry {:test/counters {:handler-fn (constantly {:datastar/redirect "/elsewhere"
+                                                                             :datastar/headers {"X-Test" "1"}})
+                                                    :authorized? (constantly true)}}
+                   :query {:query/name :test/counters
+                           :query/id (random-uuid)
+                           :query/timestamp (time/now)}}]
+      (is (nil? (ds/poll-and-render context nil)))))
+  (testing "result with redirect + hiccup renders hiccup and ignores redirect/headers"
+    (let [context {:query-registry {:test/counters {:handler-fn (constantly {:datastar/redirect "/elsewhere"
+                                                                             :datastar/headers {"X-Test" "1"}
+                                                                             :datastar/hiccup [:div#app "live"]})
+                                                    :authorized? (constantly true)}}
+                   :query {:query/name :test/counters
+                           :query/id (random-uuid)
+                           :query/timestamp (time/now)}}
+          res (ds/poll-and-render context nil)]
+      (is (= "datastar-patch-elements" (get-in res [:event :name])))
+      (is (str/includes? (get-in res [:event :data]) "live")))))
+
+(deftest e2e-page-redirects-and-custom-headers-test
+  (let [metadata-calls (atom [])
+        records (atom [])
+        entry {:datastar/path "/rh/:mode"
+               :authorized? #(= :editor (get-in % [:auth-claims :role]))
+               :datastar/interceptors [(inject-auth-from-header-interceptor)]
+               :handler-fn
+               (fn [{{:keys [mode]} :query}]
+                 (case mode
+                   "redir-str" {:datastar/redirect "/target"}
+                   "redir-map-default" {:datastar/redirect {:location "/target-map"}}
+                   "redir-301" {:datastar/redirect {:location "/moved" :status 301}}
+                   "redir-302" {:datastar/redirect {:location "/found" :status 302}}
+                   "redir-303" {:datastar/redirect {:location "/see-other" :status 303}}
+                   "redir-307" {:datastar/redirect {:location "/temp" :status 307}}
+                   "redir-308" {:datastar/redirect {:location "/perm" :status 308}}
+                   "redir-headers" {:datastar/redirect {:location "/canonical" :status 301}
+                                    :datastar/headers {"location" "/wrong"
+                                                       "cache-control" "public, max-age=300"
+                                                       "X-Trace" "trace-1"
+                                                       "Set-Cookie" ["a=1; Path=/" "b=2; Path=/"]}}
+                   "html-headers" {:datastar/hiccup [:main#app "With headers"]
+                                   :datastar/headers {"cache-control" "public, max-age=60"
+                                                      "X-Custom" "hello"
+                                                      "Set-Cookie" ["c=3; Path=/" "d=4; Path=/"]}}
+                   "html-ct-override" {:datastar/hiccup [:main#app "CT"]
+                                       :datastar/headers {"content-type" "application/xhtml+xml;charset=utf-8"}}
+                   "empty-headers" {:datastar/hiccup [:main#app "Empty headers"]
+                                    :datastar/headers {}}
+                   "204-headers" {:datastar/status 204
+                                  :datastar/headers {"cache-control" "private"
+                                                     "ETag" "\"v1\""}}
+                   "304-headers" {:datastar/status 304
+                                  :datastar/headers {"ETag" "\"v2\""}}
+                   "anom-ignored" {::anom/category ::anom/not-found
+                                   :datastar/redirect "/should-not-redirect"
+                                   :datastar/headers {"X-Leak" "nope" :bad-key "ignored"}}
+                   "throw-after-headers" {:datastar/hiccup [:main (lazy-seq (throw (ex-info "boom" {})))]
+                                          :datastar/headers {"X-Should-Not-Leak" "secret"}}
+                   ;; Invalid redirect cases
+                   "bad-redir-blank" {:datastar/redirect "   "}
+                   "bad-redir-crlf" {:datastar/redirect "/ok\r\nX-Evil: 1"}
+                   "bad-redir-lf" {:datastar/redirect "/ok\nfoo"}
+                   "bad-redir-status" {:datastar/redirect {:location "/ok" :status 200}}
+                   "bad-redir-status-304" {:datastar/redirect {:location "/ok" :status 304}}
+                   "bad-redir-missing-loc" {:datastar/redirect {:status 302}}
+                   "bad-redir-nil" {:datastar/redirect nil}
+                   "bad-redir-type" {:datastar/redirect 302}
+                   "bad-redir-extra-key" {:datastar/redirect {:location "/ok" :code 301}}
+                   "bad-redir-headers" {:datastar/redirect "/ok"
+                                        :datastar/headers {"X-Bad" "val\r\ninjected"}}
+                   ;; Invalid headers cases
+                   "bad-hdr-nil" {:datastar/hiccup [:main "x"] :datastar/headers nil}
+                   "bad-hdr-vec" {:datastar/hiccup [:main "x"] :datastar/headers [["X-A" "1"]]}
+                   "bad-hdr-kw-key" {:datastar/hiccup [:main "x"] :datastar/headers {:x-a "1"}}
+                   "bad-hdr-blank-key" {:datastar/hiccup [:main "x"] :datastar/headers {"  " "1"}}
+                   "bad-hdr-crlf-key" {:datastar/hiccup [:main "x"] :datastar/headers {"X-A\r\n" "1"}}
+                   "bad-hdr-int-val" {:datastar/hiccup [:main "x"] :datastar/headers {"X-A" 123}}
+                   "bad-hdr-crlf-val" {:datastar/hiccup [:main "x"] :datastar/headers {"X-A" "a\nb"}}
+                   "bad-hdr-seq-bad" {:datastar/hiccup [:main "x"] :datastar/headers {"X-A" ["ok" "bad\r\n"]}}
+                   "bad-hdr-seq-int" {:datastar/hiccup [:main "x"] :datastar/headers {"X-A" ["ok" 42]}}
+                   {:datastar/hiccup [:main#app "default"]}))}
+        metadata (fn [{:keys [request]}]
+                   (swap! metadata-calls conj (:uri request))
+                   {:title (str "Meta " (:uri request))})
+        context {:query-registry {:test/redirect-and-headers-page entry}}
+        routes (ds/routes context {} {:datastar/initial-render :html
+                                      :datastar/shim-opts {:page-meta metadata}})
+        server (ws/start {:http/routes routes :http/port 0 :http/join? false})
+        batch-id (random-uuid)
+        delivered (promise)
+        stop-publisher (u/start-publisher!
+                        {:type :console
+                         :transform (fn [events]
+                                      (doseq [event events]
+                                        (when (= :test/redirect-and-headers-page (:query-name event))
+                                          (swap! records conj event))
+                                        (when (= batch-id (:batch-complete event))
+                                          (deliver delivered true)))
+                                      [])})
+        client (-> (HttpClient/newBuilder)
+                   (.followRedirects java.net.http.HttpClient$Redirect/NEVER)
+                   .build)
+        fetch (fn [mode role]
+                (let [uri (URI/create (str "http://localhost:" (get-server-port server) "/rh/" mode))
+                      req (-> (HttpRequest/newBuilder uri)
+                              (.header "X-Test-User-Id" (str test-user-id-a))
+                              (.header "X-Test-Role" role)
+                              (.timeout (java.time.Duration/ofSeconds 5))
+                              .build)]
+                  (.send client req (HttpResponse$BodyHandlers/ofString))))]
+    (try
+      (testing "string and map redirects skip page-meta and emit no HTML body"
+        (doseq [[mode expected-status expected-loc]
+                [["redir-str" 303 "/target"]
+                 ["redir-map-default" 303 "/target-map"]
+                 ["redir-301" 301 "/moved"]
+                 ["redir-302" 302 "/found"]
+                 ["redir-303" 303 "/see-other"]
+                 ["redir-307" 307 "/temp"]
+                 ["redir-308" 308 "/perm"]]]
+          (let [resp (fetch mode "editor")]
+            (is (= expected-status (.statusCode resp)) mode)
+            (is (= [expected-loc] (vec (.allValues (.headers resp) "location"))) mode)
+            (is (= ["no-store"] (vec (.allValues (.headers resp) "cache-control"))) mode)
+            (is (empty? (.body resp)) mode)))
+        (is (empty? @metadata-calls) "redirects must not invoke :page-meta"))
+
+      (testing "redirect merges custom headers case-insensitively and Location wins"
+        (let [resp (fetch "redir-headers" "editor")]
+          (is (= 301 (.statusCode resp)))
+          (is (= ["/canonical"] (vec (.allValues (.headers resp) "location"))))
+          (is (= ["public, max-age=300"] (vec (.allValues (.headers resp) "cache-control"))))
+          (is (= ["trace-1"] (vec (.allValues (.headers resp) "x-trace"))))
+          (is (= ["a=1; Path=/" "b=2; Path=/"] (vec (.allValues (.headers resp) "set-cookie"))))
+          (is (empty? (.body resp)))
+          (is (empty? @metadata-calls))))
+
+      (testing "HTML response merges custom headers case-insensitively without duplicates"
+        (let [resp (fetch "html-headers" "editor")]
+          (is (= 200 (.statusCode resp)))
+          (is (= ["public, max-age=60"] (vec (.allValues (.headers resp) "cache-control"))))
+          (is (= ["hello"] (vec (.allValues (.headers resp) "x-custom"))))
+          (is (= ["c=3; Path=/" "d=4; Path=/"] (vec (.allValues (.headers resp) "set-cookie"))))
+          (is (str/includes? (first (.allValues (.headers resp) "content-type")) "text/html"))
+          (is (str/includes? (.body resp) "<title>Meta /rh/html-headers</title>"))
+          (is (str/includes? (.body resp) "With headers")))
+        (let [resp (fetch "html-ct-override" "editor")]
+          (is (= 200 (.statusCode resp)))
+          (is (= ["application/xhtml+xml;charset=utf-8"]
+                 (vec (.allValues (.headers resp) "content-type")))))
+        (let [resp (fetch "empty-headers" "editor")]
+          (is (= 200 (.statusCode resp)))
+          (is (= ["no-store"] (vec (.allValues (.headers resp) "cache-control"))))))
+
+      (testing "bodyless statuses merge custom headers and keep empty body"
+        (let [r204 (fetch "204-headers" "editor")
+              r304 (fetch "304-headers" "editor")]
+          (is (= 204 (.statusCode r204)))
+          (is (= ["private"] (vec (.allValues (.headers r204) "cache-control"))))
+          (is (= ["\"v1\""] (vec (.allValues (.headers r204) "etag"))))
+          (is (empty? (.body r204)))
+          (is (= 304 (.statusCode r304)))
+          (is (= ["no-store"] (vec (.allValues (.headers r304) "cache-control"))))
+          (is (= ["\"v2\""] (vec (.allValues (.headers r304) "etag"))))
+          (is (empty? (.body r304)))))
+
+      (testing "anomalies and unauthorized ignore redirect and headers"
+        (let [anom-resp (fetch "anom-ignored" "editor")
+              unauth-resp (fetch "html-headers" "reader")]
+          (is (= 404 (.statusCode anom-resp)))
+          (is (empty? (.allValues (.headers anom-resp) "location")))
+          (is (empty? (.allValues (.headers anom-resp) "x-leak")))
+          (is (= 200 (.statusCode unauth-resp)) "streaming unauthorized retains 200 shell")
+          (is (empty? (.allValues (.headers unauth-resp) "x-custom")))))
+
+      (testing "render exception after valid custom headers does not leak them on 500"
+        (let [resp (fetch "throw-after-headers" "editor")]
+          (is (= 500 (.statusCode resp)))
+          (is (empty? (.allValues (.headers resp) "x-should-not-leak")))
+          (is (= ["no-store"] (vec (.allValues (.headers resp) "cache-control"))))))
+
+      (testing "invalid redirects and invalid headers log ::initial-page-render-error and return 500"
+        (let [bad-modes ["bad-redir-blank" "bad-redir-crlf" "bad-redir-lf"
+                         "bad-redir-status" "bad-redir-status-304"
+                         "bad-redir-missing-loc" "bad-redir-nil" "bad-redir-type"
+                         "bad-redir-extra-key" "bad-redir-headers"
+                         "bad-hdr-nil" "bad-hdr-vec" "bad-hdr-kw-key"
+                         "bad-hdr-blank-key" "bad-hdr-crlf-key" "bad-hdr-int-val"
+                         "bad-hdr-crlf-val" "bad-hdr-seq-bad" "bad-hdr-seq-int"]]
+          (doseq [mode bad-modes]
+            (let [resp (fetch mode "editor")]
+              (is (= 500 (.statusCode resp)) mode)
+              (is (str/includes? (.body resp) "Unable to render page") mode)))
+          (u/log ::rh-complete :batch-complete batch-id)
+          (is (true? (deref delivered 5000 false)))
+          ;; 1 from throw-after-headers + all bad-modes
+          (is (= (inc (count bad-modes))
+                 (count (filter #(= ::ds/initial-page-render-error (:mulog/event-name %)) @records))))))
+
+      (testing "case-insensitive header merging preserves caller key casing in Ring response map"
+        (let [page-route (first (filter #(= "/rh/:mode" (first %)) routes))
+              handler (peek (nth page-route 2))
+              ctx {:request {:path-params {:mode "html-headers"}}
+                   :grain/additional-context {:auth-claims {:role :editor}}}
+              headers (get-in ((:enter handler) ctx) [:response :headers])]
+          (is (contains? headers "cache-control"))
+          (is (not (contains? headers "Cache-Control")))
+          (is (= "public, max-age=60" (get headers "cache-control")))))
+      (finally
+        (stop-publisher)
+        (ws/stop server)))))
+
+(deftest e2e-non-streaming-html-pages-test
+  (let [metadata-calls (atom [])
+        static-entry {:datastar/path "/docs/:slug"
+                      :datastar/stream? false
+                      :authorized? #(= :editor (get-in % [:auth-claims :role]))
+                      :datastar/interceptors [(inject-auth-from-header-interceptor)]
+                      :handler-fn
+                      (fn [{{:keys [slug]} :query}]
+                        (case slug
+                          "empty" {:query/result []}
+                          "redirect" {:datastar/redirect "/docs/guide"}
+                          {:query/result {:slug slug}
+                           :datastar/hiccup [:article (str "Doc: " slug)]
+                           :datastar/headers {"cache-control" "public, max-age=120"}}))}
+        no-script-entry {:datastar/path "/pure-static"
+                         :datastar/stream? false
+                         :datastar/shim-opts {:datastar-url nil}
+                         :authorized? (constantly true)
+                         :handler-fn (fn [_] {:datastar/hiccup [:article "Zero JS"]})}
+        metadata (fn [{:keys [request result]}]
+                   (swap! metadata-calls conj (:uri request))
+                   {:title (str "Doc " (get-in result [:query/result :slug]))})
+        context {:query-registry {:test/static-html-page static-entry
+                                  :test/static-no-script-page no-script-entry}}
+        routes (ds/routes context {} {:datastar/initial-render :html
+                                      :datastar/shim-opts {:datastar-url "/assets/datastar.js"
+                                                           :page-meta metadata}})
+        server (ws/start {:http/routes routes :http/port 0 :http/join? false})
+        client (-> (HttpClient/newBuilder)
+                   (.followRedirects java.net.http.HttpClient$Redirect/NEVER)
+                   .build)
+        fetch (fn [method path role]
+                (let [uri (URI/create (str "http://localhost:" (get-server-port server) path))
+                      builder (-> (HttpRequest/newBuilder uri)
+                                  (.timeout (java.time.Duration/ofSeconds 5)))
+                      builder (if role
+                                (-> builder
+                                    (.header "X-Test-User-Id" (str test-user-id-a))
+                                    (.header "X-Test-Role" role))
+                                builder)
+                      builder (case method
+                                :get (.GET builder)
+                                :post (.POST builder (HttpRequest$BodyPublishers/ofString "{}")))]
+                  (.send client (.build builder) (HttpResponse$BodyHandlers/ofString))))]
+    (try
+      (testing "authorized non-streaming page renders HTML without stream wiring, keeping script and __grainAction"
+        (let [resp (fetch :get "/docs/guide" "editor")
+              html (.body resp)]
+          (is (= 200 (.statusCode resp)))
+          (is (= ["public, max-age=120"] (vec (.allValues (.headers resp) "cache-control"))))
+          (is (str/includes? html "<title>Doc guide</title>"))
+          (is (str/includes? html "<article>Doc: guide</article>"))
+          (is (str/includes? html "/assets/datastar.js"))
+          (is (str/includes? html "__grainAction"))
+          (is (not (str/includes? html "data-init")))
+          (is (not (str/includes? html "dsNonce")))))
+
+      (testing "non-streaming page with no hiccup omits fallback empty #app div"
+        (let [resp (fetch :get "/docs/empty" "editor")
+              html (.body resp)]
+          (is (= 200 (.statusCode resp)))
+          (is (not (str/includes? html "id=\"app\"")))
+          (is (not (str/includes? html "data-init")))))
+
+      (testing "non-streaming page omits /__stream GET and POST routes"
+        (is (= 404 (.statusCode (fetch :get "/docs/guide/__stream" "editor"))))
+        (is (= 404 (.statusCode (fetch :post "/docs/guide/__stream" "editor")))))
+
+      (testing "non-streaming page with :datastar-url nil omits script and data-signals"
+        (let [resp (fetch :get "/pure-static" nil)
+              html (.body resp)]
+          (is (= 200 (.statusCode resp)))
+          (is (str/includes? html "<article>Zero JS</article>"))
+          (is (not (str/includes? html "<script")))
+          (is (not (str/includes? html "data-signals")))
+          (is (not (str/includes? html "__grainAction")))
+          (is (not (str/includes? html "data-init")))
+          (is (not (str/includes? html "dsNonce")))))
+
+      (testing "non-streaming page redirect works"
+        (let [resp (fetch :get "/docs/redirect" "editor")]
+          (is (= 303 (.statusCode resp)))
+          (is (= ["/docs/guide"] (vec (.allValues (.headers resp) "location"))))
+          (is (empty? (.body resp)))))
+
+      (testing "unauthorized GET on non-streaming page returns 403 with no query content or page-meta"
+        (let [before (count @metadata-calls)
+              resp (fetch :get "/docs/guide" "reader")
+              html (.body resp)]
+          (is (= 403 (.statusCode resp)))
+          (is (= before (count @metadata-calls)))
+          (is (not (str/includes? html "Doc: guide")))
+          (is (not (str/includes? html "<title>Doc ")))
+          (is (not (str/includes? html "id=\"app\"")))
+          (is (not (str/includes? html "data-init")))
+          (is (not (str/includes? html "dsNonce")))))
+      (testing "missing :authorized? on non-streaming page returns 403"
+        (let [unprotected-routes (ds/routes {:query-registry
+                                             {:test/static-no-script-page
+                                              {:datastar/path "/no-auth"
+                                               :datastar/stream? false
+                                               :handler-fn (fn [_] {:datastar/hiccup [:article "Secret"]})}}}
+                                            {} {:datastar/initial-render :html})
+              page-handler (peek (nth (first unprotected-routes) 2))
+              resp (:response ((:enter page-handler) {}))]
+          (is (= 403 (:status resp)))
+          (is (not (str/includes? (:body resp) "Secret")))))
+      (finally (ws/stop server)))))
+
+(deftest e2e-gate-path-params-test
+  (let [entry {:datastar/path "/gated-items/:item-id"
+               :authorized? (constantly true)
+               :datastar/gate {:check (fn [gate-ctx]
+                                        (= "open-1" (get-in gate-ctx [:path-params :item-id])))
+                               :redirect (fn [gate-ctx]
+                                           (str "/item-locked/"
+                                                (get-in gate-ctx [:path-params :item-id])
+                                                "?src="
+                                                (get-in gate-ctx [:query-params :src])))}
+               :handler-fn (fn [{{:keys [item-id]} :query}]
+                             {:datastar/hiccup [:main (str "Item " item-id)]})}
+        routes (ds/routes {:query-registry {:test/gated-item-page entry}}
+                          {} {:datastar/initial-render :html})
+        server (ws/start {:http/routes routes :http/port 0 :http/join? false})
+        client (-> (HttpClient/newBuilder)
+                   (.followRedirects java.net.http.HttpClient$Redirect/NEVER)
+                   .build)
+        get-url (fn [path]
+                  (.send client
+                         (-> (HttpRequest/newBuilder (URI/create (str "http://localhost:" (get-server-port server) path)))
+                             .GET .build)
+                         (HttpResponse$BodyHandlers/ofString)))]
+    (try
+      (let [ok (get-url "/gated-items/open-1?src=nav")
+            blocked (get-url "/gated-items/closed-2?src=nav")]
+        (is (= 200 (.statusCode ok)))
+        (is (str/includes? (.body ok) "Item open-1"))
+        (is (= 302 (.statusCode blocked)))
+        (is (= ["/item-locked/closed-2?src=nav"]
+               (vec (.allValues (.headers blocked) "location")))))
+      (finally (ws/stop server)))))

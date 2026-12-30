@@ -54,7 +54,11 @@
                            :datastar/path "/one-shot"}
    :ui-test/customer-detail-page {:handler-fn identity
                                  :authorized? (constantly true)
-                                 :datastar/path "/admin/customers/:customer-id"}})
+                                 :datastar/path "/admin/customers/:customer-id"}
+   :ui-test/static-doc-page {:handler-fn identity
+                             :authorized? (constantly true)
+                             :datastar/path "/docs/:slug"
+                             :datastar/stream? false}})
 
 (defn- hiccup
   [source]
@@ -890,7 +894,20 @@
           [:button {:on/click {:effect (ui/dispatch :ui-test/complete-task
                                         {:task-id #uuid "00000000-0000-0000-0000-000000000001"}
                                         {:post "/actions"})}}
-           "bad"])))))
+           "bad"]))))
+  (testing "refresh rejects non-streaming queries while href still resolves them"
+    (is (thrown-with-msg?
+         clojure.lang.ExceptionInfo
+         #":datastar/stream\?"
+         (hiccup
+          [:button {:on/click {:effect (ui/refresh :ui-test/static-doc-page
+                                        {}
+                                        {:path-params {:slug "intro"}})}}
+           "bad"])))
+    (let [out (hiccup [:a {:href (ui/href :ui-test/static-doc-page
+                                   {:path-params {:slug "intro"}})}
+                       "Intro"])]
+      (is (= "/docs/intro" (:href (attrs out)))))))
 
 (deftest dispatch-schema-validation
   (testing "missing required command key fails"
